@@ -2,35 +2,24 @@
 Scrapes co-op job listings from the UVic LearningInMotion portal.
 
 Strategy:
-  - Playwright is used ONLY to wait for the user to sign in (SSO + Duo).
-  - After login, session cookies are extracted from the browser.
-  - All actual scraping is done via httpx (plain HTTP) using those cookies.
-    This avoids any browser-automation detection on the portal side.
+  - Playwright is used ONLY to wait for the user to sign in.
+  - After login, all HTTP requests are made via the browser's own fetch() API
+    (injected as JavaScript into the existing authenticated tab).
+  - This uses Dia's real network stack / TLS fingerprint so Cloudflare cannot
+    distinguish it from normal browsing. No new tabs are opened.
 """
 
 import asyncio
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
-import httpx
 from bs4 import BeautifulSoup
-from playwright.async_api import BrowserContext
+from playwright.async_api import Page
 
-from automation.browser import PORTAL_BASE, get_session_cookies
+from automation.browser import PORTAL_BASE
 
 POSTINGS_URL = f"{PORTAL_BASE}/myAccount/co-op/postings.htm"
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/129.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-CA,en;q=0.9",
-    "Referer": POSTINGS_URL,
-}
 
 
 @dataclass
@@ -53,87 +42,96 @@ class ScrapedJob:
     already_applied: bool = False
 
 
-async def scrape_jobs(context: BrowserContext) -> list[ScrapedJob]:
+# ── Browser fetch helpers ─────────────────────────────────────────────────────
+
+async def _fetch(page: Page, url: str) -> str:
+    """GET a URL using the browser's fetch — inherits session cookies and TLS fingerprint."""
+    return await page.evaluate("""async (url) => {
+        const r = await fetch(url, { credentials: 'include' });
+        return await r.text();
+    }""", url)
+
+
+async def _post(page: Page, url: str, form_data: dict) -> str:
+    """POST form data using the browser's fetch."""
+    return await page.evaluate("""async ([url, data]) => {
+        const body = new URLSearchParams(data);
+        const r = await fetch(url, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString()
+        });
+        return await r.text();
+    }""", [url, form_data])
+
+
+# ── Main entry point ──────────────────────────────────────────────────────────
+
+async def scrape_jobs(page: Page) -> list[ScrapedJob]:
     """
-    Extract session cookies from the authenticated browser, then scrape
-    all job postings via httpx (no browser automation during scraping).
+    Scrape all job postings using the authenticated browser tab.
+    Pass 1: collect all rows via search results (browser fetch).
+    Pass 2: fetch detail page for each job (concurrent, browser fetch).
     """
-    cookies = await get_session_cookies()
-    if not cookies:
-        raise RuntimeError("No session cookies found — make sure you are logged in.")
+    jobs = await _scrape_all_pages(page)
 
-    async with httpx.AsyncClient(
-        cookies=cookies,
-        headers=HEADERS,
-        follow_redirects=True,
-        timeout=30.0,
-    ) as client:
-        jobs = await _scrape_all_pages(client)
+    semaphore = asyncio.Semaphore(3)
 
-        # Fetch detail pages concurrently (up to 3 at a time)
-        semaphore = asyncio.Semaphore(3)
+    async def fetch_detail(job: ScrapedJob) -> ScrapedJob:
+        async with semaphore:
+            await asyncio.sleep(0.3)
+            return await _scrape_detail(page, job)
 
-        async def fetch_detail(job: ScrapedJob) -> ScrapedJob:
-            async with semaphore:
-                await asyncio.sleep(0.3)  # polite delay
-                return await _scrape_detail(client, job)
-
-        jobs = list(await asyncio.gather(*[fetch_detail(j) for j in jobs]))
-
-    return jobs
+    return list(await asyncio.gather(*[fetch_detail(j) for j in jobs]))
 
 
 # ── Pass 1: results table ─────────────────────────────────────────────────────
 
-async def _scrape_all_pages(client: httpx.AsyncClient) -> list[ScrapedJob]:
-    """Submit blank search and collect all result pages."""
-    # GET the search page first to pick up any hidden form fields / CSRF token
-    r = await client.get(POSTINGS_URL)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
+async def _scrape_all_pages(page: Page) -> list[ScrapedJob]:
+    # GET search page to pick up hidden fields / CSRF tokens
+    html = await _fetch(page, POSTINGS_URL)
+    soup = BeautifulSoup(html, "html.parser")
 
-    # Build POST form data from all hidden inputs on the search form
     form = soup.find("form")
     form_data: dict[str, str] = {}
+    post_url = POSTINGS_URL
+
     if form:
         for inp in form.find_all("input"):
             name = inp.get("name", "")
-            val = inp.get("value", "")
+            val  = inp.get("value", "")
             if name:
                 form_data[name] = val
+        action = form.get("action", "")
+        if action and not action.startswith("javascript"):
+            post_url = (
+                action if action.startswith("http")
+                else f"{PORTAL_BASE}/{action.lstrip('/')}"
+            )
 
-    # Submit blank search
-    post_url = POSTINGS_URL
-    if form and form.get("action"):
-        action = form["action"]
-        post_url = action if action.startswith("http") else f"{PORTAL_BASE}/{action.lstrip('/')}"
-
-    r = await client.post(post_url, data=form_data)
-    r.raise_for_status()
+    html = await _post(page, post_url, form_data)
 
     jobs: list[ScrapedJob] = []
     while True:
-        soup = BeautifulSoup(r.text, "html.parser")
+        soup = BeautifulSoup(html, "html.parser")
         jobs.extend(_parse_results_table(soup))
 
         next_url = _find_next_page(soup)
         if not next_url:
             break
         await asyncio.sleep(0.5)
-        r = await client.get(next_url)
-        r.raise_for_status()
+        html = await _fetch(page, next_url)
 
     return jobs
 
 
 def _parse_results_table(soup: BeautifulSoup) -> list[ScrapedJob]:
-    jobs: list[ScrapedJob] = []
     table = soup.find("table")
     if not table:
-        return jobs
-
-    rows = table.find_all("tr")[1:]  # skip header
-    for row in rows:
+        return []
+    jobs = []
+    for row in table.find_all("tr")[1:]:
         job = _parse_row(row)
         if job:
             jobs.append(job)
@@ -147,7 +145,6 @@ def _parse_row(row) -> Optional[ScrapedJob]:
 
     texts = [c.get_text(strip=True) for c in cells]
 
-    # Find numeric job ID column
     portal_id = ""
     id_col = -1
     for i, t in enumerate(texts):
@@ -159,15 +156,13 @@ def _parse_row(row) -> Optional[ScrapedJob]:
     if not portal_id:
         return None
 
-    # Title + link
     title = ""
     detail_url = ""
     if id_col + 1 < len(cells):
         a = cells[id_col + 1].find("a")
         if a:
             title = a.get_text(strip=True)
-            href = a.get("href", "")
-            detail_url = _build_detail_url(href, portal_id)
+            detail_url = _build_detail_url(a.get("href", ""), portal_id)
 
     org       = texts[id_col + 2] if id_col + 2 < len(texts) else ""
     division  = texts[id_col + 3] if id_col + 3 < len(texts) else ""
@@ -188,26 +183,23 @@ def _parse_row(row) -> Optional[ScrapedJob]:
 
 def _find_next_page(soup: BeautifulSoup) -> Optional[str]:
     for a in soup.find_all("a"):
-        text = a.get_text(strip=True)
-        if text in ("Next >", "Next", "»"):
+        if a.get_text(strip=True) in ("Next >", "Next", "»"):
             href = a.get("href", "")
             if href and not href.startswith("javascript"):
                 return href if href.startswith("http") else f"{PORTAL_BASE}/{href.lstrip('/')}"
     return None
 
 
-# ── Pass 2: job detail page ───────────────────────────────────────────────────
+# ── Pass 2: job detail ────────────────────────────────────────────────────────
 
-async def _scrape_detail(client: httpx.AsyncClient, job: ScrapedJob) -> ScrapedJob:
+async def _scrape_detail(page: Page, job: ScrapedJob) -> ScrapedJob:
     if not job.url:
         return job
     try:
-        r = await client.get(job.url)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
+        html = await _fetch(page, job.url)
+        soup = BeautifulSoup(html, "html.parser")
 
         def cell_after(label: str) -> str:
-            """Return text of the <td> that follows a <td> containing label."""
             for td in soup.find_all("td"):
                 if label.lower() in td.get_text().lower():
                     nxt = td.find_next_sibling("td")
@@ -215,27 +207,25 @@ async def _scrape_detail(client: httpx.AsyncClient, job: ScrapedJob) -> ScrapedJ
                         return nxt.get_text(strip=True)
             return ""
 
-        job.pay               = cell_after("Salary") or cell_after("Wage")
-        job.location          = cell_after("Job Location") or cell_after("Location")
-        job.work_term         = cell_after("Type of work term") or cell_after("Work Term")
-        job.deadline          = cell_after("Application Deadline") or cell_after("Deadline")
+        job.pay                = cell_after("Salary") or cell_after("Wage")
+        job.location           = cell_after("Job Location") or cell_after("Location")
+        job.work_term          = cell_after("Type of work term") or cell_after("Work Term")
+        job.deadline           = cell_after("Application Deadline") or cell_after("Deadline")
         job.documents_required = cell_after("Application documents") or cell_after("Documents required")
-        job.description       = cell_after("Job Description") or cell_after("Description")
-        job.requirements      = cell_after("Qualifications") or cell_after("Requirements")
+        job.description        = cell_after("Job Description") or cell_after("Description")
+        job.requirements       = cell_after("Qualifications") or cell_after("Requirements")
 
-        # Application method
-        method_td = None
         for td in soup.find_all("td"):
             if "application method" in td.get_text().lower():
-                method_td = td.find_next_sibling("td")
+                nxt = td.find_next_sibling("td")
+                if nxt:
+                    links = nxt.find_all("a", href=True)
+                    if links:
+                        job.application_method = "external"
+                        job.external_url = links[0]["href"]
+                    elif "external" in nxt.get_text().lower():
+                        job.application_method = "external"
                 break
-        if method_td:
-            links = method_td.find_all("a", href=True)
-            if links:
-                job.application_method = "external"
-                job.external_url = links[0]["href"]
-            elif "external" in method_td.get_text().lower():
-                job.application_method = "external"
 
     except Exception as e:
         print(f"[scraper] Detail error for {job.portal_id}: {e}")
