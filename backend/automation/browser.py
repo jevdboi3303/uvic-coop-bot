@@ -71,6 +71,14 @@ async def wait_for_login(page: Page, timeout_seconds: int = 300) -> bool:
     return False
 
 
+async def get_session_cookies() -> dict[str, str]:
+    """Extract portal session cookies after login — used for httpx scraping."""
+    if _context is None:
+        return {}
+    cookies = await _context.cookies([PORTAL_BASE])
+    return {c["name"]: c["value"] for c in cookies}
+
+
 async def new_page() -> Page:
     if _context is None:
         raise RuntimeError("No browser context. Call open_browser() first.")
