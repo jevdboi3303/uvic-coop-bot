@@ -70,7 +70,7 @@ async def _run_scrape(db: Session):
             _scrape_status["message"] = "Login timed out after 5 minutes"
             return
 
-        _scrape_status["message"] = "Scraping jobs..."
+        _scrape_status["message"] = "Scraping jobs (this takes a minute — fetching full details for each posting)..."
         scraped: list[ScrapedJob] = await scrape_jobs(context)
 
         new_count = 0

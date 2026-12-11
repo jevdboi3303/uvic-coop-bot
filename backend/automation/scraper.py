@@ -46,9 +46,9 @@ class ScrapedJob:
 
 async def scrape_jobs(context: BrowserContext) -> list[ScrapedJob]:
     """
-    Pass 1: collect all job rows from the search results table.
-    Returns a list of ScrapedJob with basic fields populated.
-    Detail fields (description, salary, etc.) are fetched later via scrape_job_detail().
+    Two-pass scrape:
+      Pass 1 — parse all rows from the search results table (fast).
+      Pass 2 — fetch detail page for every job (description, pay, deadline, etc.).
     """
     page = await context.new_page()
     jobs: list[ScrapedJob] = []
@@ -57,7 +57,6 @@ async def scrape_jobs(context: BrowserContext) -> list[ScrapedJob]:
         await page.goto(POSTINGS_URL, wait_until="networkidle", timeout=30000)
         await page.wait_for_timeout(1500)
 
-        # Submit blank search to get all jobs
         search_btn = await page.query_selector("button:has-text('Search'), input[value='Search']")
         if search_btn:
             await search_btn.click()
@@ -65,11 +64,21 @@ async def scrape_jobs(context: BrowserContext) -> list[ScrapedJob]:
             await page.wait_for_timeout(1500)
 
         jobs = await _parse_results_table(page)
-
     finally:
         await page.close()
 
-    return jobs
+    if not jobs:
+        return jobs
+
+    # Pass 2: fetch details for all jobs with up to 3 concurrent requests
+    semaphore = asyncio.Semaphore(3)
+
+    async def fetch_detail(job: ScrapedJob) -> ScrapedJob:
+        async with semaphore:
+            return await scrape_job_detail(context, job)
+
+    jobs = await asyncio.gather(*[fetch_detail(j) for j in jobs])
+    return list(jobs)
 
 
 async def _parse_results_table(page: Page) -> list[ScrapedJob]:
